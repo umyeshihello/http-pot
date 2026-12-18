@@ -1,0 +1,70 @@
+name: http-pot
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: pot
+      POSTGRES_USER: pot
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pot -d pot"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [internal]
+    # No published port: reach it with `docker compose exec db psql -U pot pot`
+
+  app:
+    # Prebuilt image from CI; `docker compose up -d --build` builds locally instead.
+    build: .
+    image: ${POT_IMAGE:-ghcr.io/umyeshihello/http-pot:latest}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://pot:${POSTGRES_PASSWORD}@db:5432/pot
+      BIND_ADDR: 0.0.0.0:8080
+      RUST_LOG: ${RUST_LOG:-http_pot=info}
+    # Localhost only. Public traffic should arrive through the cloudflared service below.
+    ports:
+      - "127.0.0.1:${POT_PORT:-8080}:8080"
+    healthcheck:
+      # robots.txt is never tarpitted, so it's a safe liveness probe.
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8080/robots.txt"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 768m
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+    networks: [internal, edge]
+
+  # Optional: `docker compose --profile tunnel up -d` once TUNNEL_TOKEN is set.
+  # In the Cloudflare dashboard point the tunnel's public hostname at http://app:8080
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: [tunnel]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    depends_on: [app]
+    networks: [edge]
+
+volumes:
+  pgdata:
+
+networks:
+  internal:
+    internal: true
+  edge:
